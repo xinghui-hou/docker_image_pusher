@@ -26,14 +26,12 @@ class SyncTest(unittest.TestCase):
         self.assertFalse(images[0].managed_latest)
 
     @patch.object(sync, "crane")
-    def test_version_first_then_local_alias(self, crane):
+    def test_version_first_then_alias_in_place(self, crane):
         crane.side_effect = ["sha", None, "", "sha", "sha", "old", "", "sha"]
         self.assertEqual(sync.sync(self.images, "registry/ns"), 0)
         copies = [c for c in crane.call_args_list if c.args[0] == "copy"]
-        self.assertEqual(copies, [
-            call("copy", "--jobs", "2", "ns/example@sha", "registry/ns/example:v1.0.0"),
-            call("copy", "--jobs", "2", "registry/ns/example@sha", "registry/ns/example:latest"),
-        ])
+        self.assertEqual(copies, [call("copy", "--jobs", "2", "ns/example@sha", "registry/ns/example:v1.0.0")])
+        self.assertIn(call("tag", "registry/ns/example:v1.0.0", "latest"), crane.call_args_list)
 
     @patch.object(sync, "crane", return_value="sha")
     def test_existing_tags_and_dry_run(self, crane):

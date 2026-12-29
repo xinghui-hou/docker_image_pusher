@@ -147,14 +147,18 @@ def sync(images, destination=None):
                     status = "跳过"
                 else:
                     phase = "复制"
-                    # 固定已解析的平台摘要，避免读取后上游 tag 漂移。
-                    source = image.source.split("@", 1)[0]
-                    if ":" in source.split("/")[-1]:
-                        source = source.rsplit(":", 1)[0]
                     if image.managed_latest:
-                        source = f"{destination}/{repo}"
-                    print(f"[{phase}] {image.target}{alias} {digest}")
-                    crane("copy", "--jobs", "2", f"{source}@{digest}", dst)
+                        # 层和版本 manifest 已在同一 ACR 仓库，只重指向别名。
+                        phase = "更新别名"
+                        print(f"[{phase}] {image.target}{alias} {digest}")
+                        crane("tag", f"{destination}/{repo}:{verified[key]}", tag)
+                    else:
+                        # 固定已解析的上游平台摘要，避免查询后上游 tag 漂移。
+                        source = image.source.split("@", 1)[0]
+                        if ":" in source.split("/")[-1]:
+                            source = source.rsplit(":", 1)[0]
+                        print(f"[{phase}] {image.target} {digest}")
+                        crane("copy", "--jobs", "2", f"{source}@{digest}", dst)
                     phase = "回读目标"
                     if crane("digest", dst) != digest:
                         raise RuntimeError("目标摘要与源摘要不一致")
