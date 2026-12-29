@@ -1,11 +1,11 @@
 name: Update image versions
 
 # 定时发现上游镜像的新版本号，改写 images.txt 里被托管的 managed 块，
-# 提交后再显式触发 Docker workflow 去同步镜像。
+# 每周显式触发一次 Docker workflow，即使清单未变化也能补齐漏传的版本。
 
 on:
   schedule:
-    - cron: '17 20 * * *'   # UTC 20:17 = 北京 04:17，早于 Docker workflow 的 07:07
+    - cron: '0 19 * * 0'   # UTC 周日 19:00 = 北京时间周一 03:00
   workflow_dispatch:
     inputs:
       dry_run:
@@ -28,10 +28,10 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: '3.12'
 
@@ -60,7 +60,7 @@ jobs:
           git push
 
       - name: Trigger Docker workflow
-        if: ${{ !inputs.dry_run && steps.upd.outputs.changed == 'yes' }}
+        if: ${{ !inputs.dry_run && (github.event_name == 'schedule' || steps.upd.outputs.changed == 'yes') }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: gh workflow run "Docker" --ref main --repo "${{ github.repository }}"

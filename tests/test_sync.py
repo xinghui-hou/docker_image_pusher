@@ -62,18 +62,37 @@ class VersionTest(unittest.TestCase):
         row, = update._rows_from_results([{"last_updated": "2026-10-30T01:46:51.58698Z"}])
         self.assertEqual(row["last_updated"].microsecond, 586980)
 
-    def test_unapproved_variant_holds_block(self):
-        rows = [{"name": tag, "digest": "shared"} for tag in ("latest", "v0.4.1-rocm")]
-        self.assertEqual(update.build_block({"source": "ns/repo"}, rows, 90, 3),
-                         ([], "no-match"))
+    now = dt.datetime(2026, 12, 29, 19, tzinfo=dt.timezone.utc)
+    cutoff = update.months_ago(now, 3)
 
-    def test_keep_three_and_pin_latest(self):
-        rows = [{"name": tag, "digest": tag, "last_updated": dt.datetime.now(dt.timezone.utc)}
-                for tag in ("v0.4.0", "v0.4.1", "v0.3.0", "v0.2.0", "v0.1.0")]
-        rows.append(dict(rows[-1], name="latest"))
-        block, _ = update.build_block({"source": "ns/repo"}, rows, 90, 3)
-        self.assertEqual(block[2:-1], ["ns/repo:latest", "ns/repo:v0.4.1",
-                                       "ns/repo:v0.3.0", "ns/repo:v0.1.0"])
+    def block(self, tags, latest, expired=()):
+        rows = [{"name": tag, "digest": tag, "images": [],
+                 "last_updated": self.cutoff - dt.timedelta(seconds=int(tag in expired))}
+                for tag in tags]
+        rows.append({"name": "latest", "digest": latest, "images": []})
+        cfg = {"source": "ns/repo", "preferred_variants": ["", "-cu128"]}
+        block, _ = update.build_block(cfg, rows, self.cutoff, 3)
+        return [line.split(":")[-1] for line in block if not line.startswith("#")]
+
+    def test_three_calendar_months(self):
+        self.assertEqual(self.cutoff, self.now.replace(month=9))
+        may = self.now.replace(year=2024, month=5, day=31)
+        self.assertEqual(update.months_ago(may, 3), may.replace(month=2, day=29))
+
+    def test_full_versions_and_alias(self):
+        tags = ["v0.4.0", "v0.4.1", "v0.4.1.post1", "v0.4.10", "v0.4.10-cu128",
+                "v0.5.0rc1", "v0.5.0-rc1", "nightly", "v0.6.0-rocm", "v0.9.0"]
+        self.assertEqual(self.block(tags, "v0.4.10", expired=["v0.9.0"]),
+                         ["latest", "v0.4.10", "v0.4.1.post1", "v0.4.1"])
+
+    def test_latest_does_not_displace_third_version(self):
+        tags = ["v0.4.0", "v0.4.1", "v0.3.0", "v0.2.0"]
+        self.assertEqual(self.block(tags, "v0.2.0"), ["v0.4.1", "v0.4.0", "v0.3.0"])
+
+    def test_no_backfill_or_prerelease(self):
+        tags = ["v0.1.0", "v0.2.0", "v0.3.0-rocm"]
+        for alias in ("v0.1.0", "v0.3.0-rocm", "missing"):
+            self.assertEqual(self.block(tags, alias, expired=["v0.1.0"]), ["v0.2.0"])
 
 
 if __name__ == "__main__":

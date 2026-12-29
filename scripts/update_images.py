@@ -13,8 +13,7 @@
   * "跟随官方默认"：用 latest 的 digest 反查同 digest 的版本 tag，不猜后缀。
   * 变体白名单：后缀不在 preferred_variants 里的 tag 不参与选版
     （否则 -rocm700-ml35x 这类异种构建会靠 .postN 在版本号上胜出）。
-  * 保留策略：时间窗 window_days 内、按 group_level 每组取最高版本、
-    最多保留 max_versions 个版本行。
+  * 保留策略：最近 window_months 个月内取最高的 max_versions 个稳定版，latest 另计。
   * 只改 managed 块，其它行原样保留；内容无变化则不写盘。
   * 单仓库失败隔离：某个镜像失败时保留它的旧块，继续处理下一个。
 
@@ -28,6 +27,7 @@
 """
 
 import argparse
+import calendar
 import datetime as dt
 import json
 import os
@@ -137,7 +137,16 @@ def _rows_from_results(results):
     return out
 
 
-def fetch_tags(ns, repo, window_days, fixture_dir=None, max_pages=20):
+def months_ago(now, months):
+    """按 UTC 日期向前推整月，目标月份天数不足时取月末。"""
+    if months < 1:
+        raise ValueError("window_months 必须大于零")
+    year, month = divmod(now.year * 12 + now.month - 1 - months, 12)
+    last_day = calendar.monthrange(year, month + 1)[1]
+    return now.replace(year=year, month=month + 1, day=min(now.day, last_day))
+
+
+def fetch_tags(ns, repo, cutoff, fixture_dir=None, max_pages=20):
     """拿某个仓库的 tag 列表。fixture_dir 用于离线测试。"""
     if fixture_dir:
         path = os.path.join(fixture_dir, f"{ns}__{repo}.json")
@@ -149,7 +158,6 @@ def fetch_tags(ns, repo, window_days, fixture_dir=None, max_pages=20):
             rows.extend(_rows_from_results(page.get("results", [])))
         return rows
 
-    cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=window_days)
     url = HUB_API_BASE + HUB_TAGS_PATH.format(
         ns=urllib.parse.quote(ns), repo=urllib.parse.quote(repo)
     )
@@ -251,74 +259,39 @@ def choose_latest_version(rows, preferred):
     return None, "no-match"
 
 
-LEVEL_WIDTH = {"major": 1, "minor": 2, "patch": 3}
-
-
-def group_key(ver, level):
-    """按配置的粒度取分组键：minor -> (maj,min)，patch -> (maj,min,pat)。"""
-    return ver[: LEVEL_WIDTH.get(level, 2)]
-
-
-def pick_versions(rows, window_days, preferred, group_level="minor", keep_always=()):
-    """按 group_level 分组，每组只保留最高版本；按版本降序返回 tag 名。
-
-    变体白名单：后缀不在 preferred_variants 里的 tag 一律不参与选版。
-    否则形如 v0.5.15.post1-rocm700-ml35x（AMD ROCm 构建）会靠 .post1 在
-    版本号上压过裸 v0.5.15，把一张不该要的镜像推进仓库。
-    """
-    cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=window_days)
-    keep_always = set(keep_always)
+def pick_versions(rows, cutoff, preferred):
+    """按完整稳定版本号排序。仅合并同一版本的不同构建。"""
     best = {}
     for row in rows:
         ver = parse_ver(row["name"])
-        if ver is None:
+        if not ver or row["last_updated"] < cutoff or not variant_allowed(ver[4], preferred):
             continue
-        if not variant_allowed(ver[4], preferred):
-            continue
-        if row["last_updated"] < cutoff and row["name"] not in keep_always:
-            continue
-        key = group_key(ver, group_level)
-        score = (ver[:4], -variant_rank(ver[4], preferred))
-        if key not in best or score > best[key][0]:
-            best[key] = (score, row["name"])
-    ordered = sorted(best.values(), key=lambda x: x[0], reverse=True)
-    return [name for _, name in ordered]
+        version = ver[:4]
+        choice = (variant_rank(ver[4], preferred), row["name"])
+        if version not in best or choice < best[version]:
+            best[version] = choice
+    return [best[key][1] for key in sorted(best, reverse=True)]
 
 
-def _sort_desc(names):
-    return sorted(names, key=lambda n: parse_ver(n) or (0,), reverse=True)
-
-
-def build_block(cfg, rows, window_days, default_limit=None):
-    """为单个镜像生成 managed 块（行列表）。"""
+def build_block(cfg, rows, cutoff, default_limit=3):
+    """先独立选稳定版。latest 只作为已入选版本的别名，不占名额。"""
     src = cfg["source"]
     preferred = cfg.get("preferred_variants") or [""]
     limit = cfg.get("max_versions", default_limit)
+    names = pick_versions(rows, cutoff, preferred)
+    if limit and limit > 0:
+        names = names[:limit]
 
     lines = [BEGIN_FMT.format(src=src), NOTE_LINE]
+    how = "disabled"
     if cfg.get("include_latest", True):
-        lines.append(f"{src}:latest")
-
-    latest_tag, how = choose_latest_version(rows, preferred)
-    if latest_tag and not variant_allowed(parse_ver(latest_tag)[4], preferred):
-        return [], "no-match"
-    names = pick_versions(
-        rows,
-        window_days,
-        preferred,
-        group_level=cfg.get("group_level", "minor"),
-        keep_always=[latest_tag] if latest_tag else [],
-    )
-    if latest_tag and latest_tag not in names:
-        names.insert(0, latest_tag)
-
-    # 截断到 max_versions 个版本行（不含 :latest）。
-    # latest 指向的那个版本必须保留 —— 若它被截掉，就挤掉最低位的那个。
-    if limit and limit > 0 and len(names) > limit:
-        names = names[:limit]
-        if latest_tag and latest_tag not in names:
-            names[-1] = latest_tag
-        names = _sort_desc(names)
+        selected = set(names) | {"latest"}
+        tag, how = choose_latest_version([r for r in rows if r["name"] in selected], preferred)
+        if tag:
+            lines.append(f"{src}:latest")
+            how = f"{how}, latest={tag}"
+        else:
+            print(f"[hold] {src}: latest 未匹配入选版本，保留 ACR 原别名", file=sys.stderr)
 
     lines.extend(f"{src}:{name}" for name in names)
     lines.append(END_FMT.format(src=src))
@@ -460,8 +433,8 @@ def main():
     args = parser.parse_args()
 
     cfg = load_config(args.config)
-    window_days = int(cfg.get("window_days", 90))
-    default_limit = cfg.get("max_versions")
+    cutoff = months_ago(dt.datetime.now(dt.timezone.utc), int(cfg.get("window_months", 3)))
+    default_limit = cfg.get("max_versions", 3)
 
     results = {}
     failures = 0
@@ -469,19 +442,10 @@ def main():
         src = item["source"]
         ns, _, repo = src.partition("/")
         try:
-            rows = fetch_tags(ns, repo, window_days, fixture_dir=args.fixture_dir)
+            rows = fetch_tags(ns, repo, cutoff, fixture_dir=args.fixture_dir)
             if not rows:
                 raise RuntimeError("上游返回空 tag 列表")
-            block, how = build_block(item, rows, window_days, default_limit)
-            if how in ("no-match", "no-latest") and (item.get("fallback") or "hold") == "hold":
-                fallback = existing_block(args.images, src)
-                print(
-                    f"[hold] {src}: latest 无法反查出对应版本（{how}），本轮不动",
-                    file=sys.stderr,
-                )
-                if fallback:
-                    results[src] = fallback
-                continue
+            block, how = build_block(item, rows, cutoff, default_limit)
             version_count = sum(
                 1 for line in block if not line.startswith("#") and not line.endswith(":latest")
             )

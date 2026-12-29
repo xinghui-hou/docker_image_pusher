@@ -96,17 +96,19 @@ python3 -m unittest discover -s tests
 ```
 
 ### 定时执行
-修改/.github/workflows/docker.yaml文件
-添加 schedule即可定时执行(此处cron使用UTC时区)
-![](doc/定时执行.png)
+
+北京时间**每周一 03:00** 由 `.github/workflows/update-versions.yaml` 发起一次同步
+（UTC 周日 19:00，`0 19 * * 0`）。GitHub 排队可能延后启动。
+先检查上游版本，有变化时提交清单，再触发一次 Docker 同步。清单没变化也会核验并补传。
+Docker 工作流没有单独的定时器，仍支持手动运行和直接向 main 提交 images.txt 触发同步。
 
 ### 自动跟踪上游版本（vllm / sglang）
 
-`latest` 是不可复现的浮动标签——每天同步了，却不知道它到底对应哪个版本。本项目额外提供一套**版本号自动发现**机制来解决这个问题：
+`latest` 会随上游变化，单看标签无法确定具体版本。本项目额外提供一套**版本号自动发现**机制来解决这个问题：
 
-- `config/tracked-images.yaml`：要跟踪哪些镜像、时间窗（默认 90 天）、版本分组粒度、最多保留几个版本、变体白名单。
-- `scripts/update_images.py`：调用 Docker Hub API 拉 tag 列表，用 `latest` 的 digest **反查**出它对应哪个版本号（不靠猜后缀），再按时间窗与分组规则挑出要保留的版本。
-- `.github/workflows/update-versions.yaml`：每天 04:17（北京时间）自动跑上面的脚本。
+- `config/tracked-images.yaml`：要跟踪哪些镜像、时间窗（默认 3 个月）、最多同步几个版本、变体白名单。
+- `scripts/update_images.py`：调用 Docker Hub API 拉 tag 列表，用 `latest` 的 digest **反查**出它对应哪个版本号（不靠猜后缀），再按时间窗与完整版本号挑出要保留的版本。
+- `.github/workflows/update-versions.yaml`：每周一 03:00（北京时间）触发版本检查。
 
 脚本只会改写 `images.txt` 里被托管的 **managed 块**，块外内容一律不动：
 
@@ -123,11 +125,11 @@ vllm/vllm-openai:v0.29.0
 于是阿里云仓库里会**同时存在** `:latest` 和 `:v0.31.0` 这类带版本号的 tag，既能跟随最新，也能锁定可复现的版本。
 
 版本筛选规则：
-- 只保留最近 **90 天**内更新过的版本（`latest` 当前指向的那个版本不受此限）。
-- 分组粒度按镜像分别配置：`vllm` 是 `minor`（0.30 → 0.31），`sglang` 是 `patch`（0.5.20 → 0.5.21），同组只保留版本最高的一个。
-- 每个镜像最多保留 `max_versions`（默认 **3**）个版本行，取版本号最高的几个。`latest` 指向的那个版本必定保留——若它被截掉，会挤掉最低位的那个。
-- 变体**白名单**：后缀不在 `preferred_variants` 里的 tag 一律不参与选版。这样 `-rocm700-ml35x`（AMD ROCm 构建）、`-lmslim` 这类异种 tag 不会因为 `.postN` 版本号更高而被误选。
-- 反查不到 `latest` 对应版本时 **hold**：本轮不动，等下一轮再试，绝不猜。
+- 从检查时刻按 UTC 往前推 **3 个月**（`window_months`，遇短月取月末），以 Docker Hub 的 `last_updated` 为准。
+- 每个托管镜像按完整版本号降序取最高的 **3 个稳定版本**（`max_versions`）。不足 3 个时不补旧版。不同 patch 和 .postN 分别计数，排除 RC、dev、nightly 等预发布版。
+- 同版本不同构建只占一个名额，按 `preferred_variants` 白名单顺序选择，优先无后缀的正式版。
+- `latest` 是额外别名，不占版本名额。若发现时它没有匹配入选版本，仅更新版本标签，保留阿里云已有的 `latest`。若复制期间发生漂移，同步会报错并保留原别名。
+- 上述规则只适用于托管块。块外手工指定的镜像仍按原 tag 同步，不参与自动筛选。
 
 > 注意 `workflow_dispatch` 的 `dry_run` 是**布尔**输入。判断"非 dry-run"必须写 `!inputs.dry_run`，
 > 不能写 `inputs.dry_run != 'true'` —— GitHub 表达式跨类型比较会转成数字（`true`→1、`'true'`→NaN），
