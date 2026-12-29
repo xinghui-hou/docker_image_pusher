@@ -60,8 +60,8 @@ shrimp-images 即 ALIYUN_NAME_SPACE(阿里云命名空间)<br>
 alpine 即 阿里云中显示的镜像名<br>
 
 ### 多架构
-需要在images.txt中用 --platform=xxxxx手动指定镜像架构
-指定后的架构会以前缀的形式放在镜像名字前面
+未指定架构时复制 `linux/amd64`。显式指定单个平台（如 `--platform=linux/arm64`）时，目标镜像名加上平台前缀。
+指定多个平台（如 `--platform=linux/arm64,linux/amd64`）时，校验上游索引包含所有指定平台，再复制**完整索引及其子镜像**，目标名不加平台前缀。仓库拉取端会按宿主机架构自动选择。
 ![](doc/多架构.png)
 
 ### 镜像重名
@@ -76,9 +76,7 @@ xiaoyaliu/alist
 
 ### 同步与核验
 
-`Docker` 工作流按 `images.txt` 顺序处理版本标签，最后核对托管的 `latest`。默认复制
-`linux/amd64`，显式指定平台时继续使用原来的目标名前缀。同步按单平台 manifest 摘要比对，
-上游多架构索引的摘要可能不同。目标摘要相同则跳过，复制后重新读取摘要核验。
+`Docker` 工作流按 `images.txt` 顺序处理版本标签，最后核对托管的 `latest`。单架构按平台 manifest 摘要比对，多架构按完整索引摘要比对并核验所需平台。目标摘要相同则跳过，复制后重新读取摘要核验。
 
 在 Actions 的运行摘要中查看每个标签的状态和摘要，例如 `sglang:latest = v1.0.1`。
 只有同摘要的版本标签已验证，才会用 `crane tag` 在目标仓库内重指向 `latest`，不重新上传镜像层。
@@ -102,12 +100,12 @@ python3 -m unittest discover -s tests
 先检查上游版本，有变化时提交清单，再触发一次 Docker 同步。清单没变化也会核验并补传。
 Docker 工作流没有单独的定时器，仍支持手动运行和向 main 提交 images.txt 或 scripts/sync_images.py 触发同步。
 
-### 自动跟踪上游版本（vllm / sglang）
+### 自动跟踪上游版本（vLLM / SGLang / vLLM Ascend）
 
 `latest` 会随上游变化，单看标签无法确定具体版本。本项目额外提供一套**版本号自动发现**机制来解决这个问题：
 
 - `config/tracked-images.yaml`：要跟踪哪些镜像、时间窗（默认 3 个月）、最多同步几个版本、变体白名单。
-- `scripts/update_images.py`：调用 Docker Hub API 拉 tag 列表，用 `latest` 的 digest **反查**出它对应哪个版本号（不靠猜后缀），再按时间窗与完整版本号挑出要保留的版本。
+- `scripts/update_images.py`：从 Docker Hub 和 Quay 分页查询标签，先筛选时间、变体及所需平台，再按完整版本号排序。
 - `.github/workflows/update-versions.yaml`：每周一 03:00（北京时间）触发版本检查。
 
 脚本只会改写 `images.txt` 里被托管的 **managed 块**，块外内容一律不动：
@@ -125,11 +123,26 @@ vllm/vllm-openai:v0.29.0
 于是阿里云仓库里会**同时存在** `:latest` 和 `:v0.31.0` 这类带版本号的 tag，既能跟随最新，也能锁定可复现的版本。
 
 版本筛选规则：
-- 从检查时刻按 UTC 往前推 **3 个月**（`window_months`，遇短月取月末），以 Docker Hub 的 `last_updated` 为准。
+- 从检查时刻按 UTC 往前推 **3 个月**（`window_months`，遇短月取月末），使用 Docker Hub 的 `last_updated` 或 Quay 的 `start_ts`。
 - 每个托管镜像按完整版本号降序取最高的 **3 个稳定版本**（`max_versions`）。不足 3 个时不补旧版。不同 patch 和 .postN 分别计数，排除 RC、dev、nightly 等预发布版。
-- 同版本不同构建只占一个名额，按 `preferred_variants` 白名单顺序选择，优先无后缀的正式版。
-- `latest` 是额外别名，不占版本名额。若发现时它没有匹配入选版本，仅更新版本标签，保留阿里云已有的 `latest`。若复制期间发生漂移，同步会报错并保留原别名。
+- 同版本不同构建只占一个名额，按 `preferred_variants` 白名单顺序选择，SGLang 和 vLLM OpenAI 优先无后缀的正式版。
+- `latest` 是额外别名，不占版本名额。SGLang 和 vLLM OpenAI 按上游 `latest` 的摘要反查版本。若发现时它没有匹配入选版本，仅更新版本标签，保留阿里云已有的 `latest`。若复制期间发生漂移，同步会报错并保留原别名。
 - 上述规则只适用于托管块。块外手工指定的镜像仍按原 tag 同步，不参与自动筛选。
+
+#### vLLM Ascend
+
+跟踪 `quay.io/ascend/vllm-ascend` 的 `-a3-openeuler` 稳定版本。A3 和 openEuler 限定加速卡系列和系统，CPU 平台另行检查。
+只选择同时包含 `linux/arm64` 和 `linux/amd64` 的版本，单架构、RC、nightly 及其他产品线不会挤占名额。
+配置 `latest_policy: highest` 后，托管块的 `--tag=latest` 让目标 `latest` 跟随该系列入选的最高版本，独立于 Quay 的通用 `latest`。
+没有合格版本时保留目标仓库已有标签。曾经手动同步的旧 tag 也不会自动补齐平台。
+
+用以下命令检查平台并拉取镜像。生产部署可将 `latest` 替换成 `images.txt` 中的完整版本标签。
+
+```bash
+image="${ALIYUN_REGISTRY}/${ALIYUN_NAME_SPACE}/vllm-ascend:latest"
+docker buildx imagetools inspect "$image"
+docker pull "$image"
+```
 
 > 注意 `workflow_dispatch` 的 `dry_run` 是**布尔**输入。判断"非 dry-run"必须写 `!inputs.dry_run`，
 > 不能写 `inputs.dry_run != 'true'` —— GitHub 表达式跨类型比较会转成数字（`true`→1、`'true'`→NaN），
@@ -144,35 +157,18 @@ vllm/vllm-openai:v0.29.0
 
 ### 阿里云 ACR 个人版限制与旧镜像清理
 
-本项目使用 ACR **个人版**（免费）。它的实际限制如下（2026-10 查证）：
+**同步窗口只决定本周同步哪些版本**。清单外的历史标签仍可用于回滚。根据[阿里云版本清理文档](https://help.aliyun.com/zh/acr/user-guide/delete-image-tags)，个人版需要在控制台手工删除。企业版可配置保留策略，按最近推送数量和标签正则筛选。推送顺序可能与上游版本号顺序不同。
 
-| 项目 | 个人版实际情况 |
-|---|---|
-| 镜像总存储容量 | **无总量上限**（个人版免费，上传/拉取镜像均免费，未设总容量配额） |
-| 命名空间 | **3 个** |
-| 镜像仓库数 | **300 个** |
-| 单镜像大小 | 文档在函数计算场景给出「未解压 ≤3 GB，部分地域 10 GB」，**是否作用于 ACR 推送本身需自行确认** |
-| 生命周期自动清理 | 不支持（企业版才有） |
-| OpenAPI | 不提供（个人版不支持 API 操作） |
-| SLA | 无 |
+#### 只读预览
 
-结论：**容量不缺，缺的是"自动清理"能力。**
-
-#### 旧镜像怎么清理
-
-个人版**没有可配置的自动清理**：生命周期规则（`CreateArtifactLifecycleRule`）与删除接口（`DeleteRepoTag`）都要求 `InstanceId`，那是企业版实例才有的东西。
-
-手动删除路径：
-
-> ACR 控制台 → 镜像仓库 → 选中仓库 → 版本列表 → 删除指定 tag
-
-如果将来想自动化，先实测个人版是否开放标准 registry v2 删除接口（官方未承诺支持，大概率被禁）：
+在包含 Git 历史的仓库根目录执行。依赖 Python 3.9+、PyYAML 和上文的 crane，私有仓库需先登录。参数为目标仓库域名及命名空间。
 
 ```bash
-curl -i -X DELETE -u "<username>:<password>" \
-  -H "Accept: application/vnd.docker.distribution.manifest.v2+json" \
-  "https://<registry>/v2/<namespace>/<repo>/manifests/<digest>"
+python3 -m pip install pyyaml
+python3 -m scripts.preview_cleanup "${ALIYUN_REGISTRY}/${ALIYUN_NAME_SPACE}"
 ```
 
-返回 `202` 才说明可用；否则只能升级企业版。
-
+- 预览只调用 `crane ls` 和 `crane digest`，没有删除开关。仅列出在本地 Git 历史中曾受托管、仍匹配变体白名单、且版本号低于当前全部入选版本的标签。浅克隆可能漏掉候选。
+- 默认至少保留 `max_versions` 个已托管稳定版本。加 `--keep-versions 5` 可在预览中额外保留回滚版本。预览不按 ACR 上传时间推断版本年龄。
+- 保护 `latest`、当前清单、未托管标签，以及与保留项共享摘要的标签。无入选版本或清单尚未同步完整时跳过该仓库。
+- 核对部署、离线安装和回滚依赖后，可在[控制台](https://cr.console.aliyun.com/)进入个人版实例 → 镜像仓库 → 目标仓库 → 版本列表，按完整标签名手动处理。避免按摘要直接删除，共用摘要的其他标签也可能受影响。
