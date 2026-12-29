@@ -11,6 +11,7 @@ on:
     branches: [ main ]
     paths:
       - 'images.txt'
+      - 'scripts/sync_images.py'
 
 permissions:
   contents: read

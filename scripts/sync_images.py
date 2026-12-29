@@ -62,9 +62,50 @@ def parse_images(lines):
     return sorted(images, key=lambda img: img.managed_latest)
 
 
+def copy_image(command):
+    """监测复制子进程的写入量。大层仍在传输时，不能只按静默时间判断超时。"""
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True) as proc:
+        stats = Path(f"/proc/{proc.pid}/io")
+        previous = idle = layers = 0
+        while True:
+            try:
+                out, err = proc.communicate(timeout=60)
+                return subprocess.CompletedProcess(command, proc.returncode, out, err)
+            except subprocess.TimeoutExpired as exc:
+                # communicate 超时时 stderr 是截至当前的累计字节串。
+                completed = (exc.stderr or b"").count(b"blob: sha256:")
+                try:
+                    written = int(dict(line.split(": ") for line in stats.read_text().splitlines())["wchar"])
+                except (OSError, KeyError, ValueError):
+                    written = None
+                progress = completed > layers
+                if written is not None:
+                    progress |= written - previous >= 1024 * 1024
+                    previous = written
+                idle = 0 if progress else idle + 1
+                layers = completed
+                amount = f"，进程累计写入约 {written // 1048576} MiB" if written is not None else ""
+                print(f"  已处理 {layers} 层{amount}，连续 {idle} 分钟无明显进展")
+                if idle >= (4 if written is not None else 20):
+                    proc.kill()
+                    _, err = proc.communicate()
+                    return subprocess.CompletedProcess(command, 1, "", err + f"\ntimeout: {idle} 分钟无进展")
+
+
+def run_crane(args):
+    command = ["crane", *args]
+    if args[0] == "copy":
+        return copy_image(command)
+    try:
+        return subprocess.run(command, capture_output=True, text=True, timeout=90)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(command, 1, "", "timeout: 查询摘要超过 90 秒")
+
+
 def crane(*args, missing_ok=False):
     for attempt in range(3):
-        result = subprocess.run(["crane", *args], capture_output=True, text=True)
+        result = run_crane(args)
         if result.returncode == 0:
             return result.stdout.strip()
         # 不在公开日志中输出 blob 请求的临时签名参数。

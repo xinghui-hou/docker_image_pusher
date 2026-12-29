@@ -84,7 +84,7 @@ xiaoyaliu/alist
 只有同摘要的版本标签已验证，才会从目标仓库内更新托管的 `latest`。
 如果上游刚刚发布、清单尚未更新或对应版本复制失败，该镜像保留原 `latest`，
 其余镜像继续处理，最终任务报错。先检查失败阶段，再运行版本发现或重新同步。
-遇到 429、服务端 5xx 或超时等临时错误，最多额外重试两次。
+复制期间每分钟输出已处理层数和进程累计写入量，写入量包含协议开销。Linux Runner 连续 4 分钟既没有新完成的层、每分钟写入又不足 1 MiB 时中止本次复制。遇到 429、服务端 5xx 或超时等临时错误，最多额外重试两次。
 
 在 Actions → Docker → Run workflow 中勾选 `dry_run` 可以只检查上游和版本对应关系，
 不会登录或写入阿里云。在仓库根目录也可以执行以下命令（需要 Go 1.25+ 和 Python 3.9+）。
@@ -100,7 +100,7 @@ python3 -m unittest discover -s tests
 北京时间**每周一 03:00** 由 `.github/workflows/update-versions.yaml` 发起一次同步
 （UTC 周日 19:00，`0 19 * * 0`）。GitHub 排队可能延后启动。
 先检查上游版本，有变化时提交清单，再触发一次 Docker 同步。清单没变化也会核验并补传。
-Docker 工作流没有单独的定时器，仍支持手动运行和直接向 main 提交 images.txt 触发同步。
+Docker 工作流没有单独的定时器，仍支持手动运行和向 main 提交 images.txt 或 scripts/sync_images.py 触发同步。
 
 ### 自动跟踪上游版本（vllm / sglang）
 

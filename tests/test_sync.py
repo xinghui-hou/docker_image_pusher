@@ -1,6 +1,7 @@
 import datetime as dt
 import unittest
 from unittest.mock import patch, call
+import subprocess
 
 from scripts import sync_images as sync
 from scripts import update_images as update
@@ -55,6 +56,27 @@ class SyncTest(unittest.TestCase):
         crane.side_effect = ["sha", "sha", "new"]
         self.assertEqual(sync.sync(self.images, "registry/ns"), 1)
         self.assertEqual(crane.call_count, 3)
+
+
+class TransferTest(unittest.TestCase):
+    @patch("pathlib.Path.read_text", return_value="wchar: 0")
+    @patch.object(subprocess, "Popen")
+    def test_stuck_copy_is_stopped(self, popen, read):
+        proc = popen.return_value.__enter__.return_value
+        timeout = subprocess.TimeoutExpired("crane", 60)
+        proc.communicate.side_effect = [timeout] * 4 + [("", "")]
+        result = sync.copy_image(["crane", "copy"])
+        proc.kill.assert_called_once()
+        self.assertIn("timeout", result.stderr)
+
+    @patch("pathlib.Path.read_text", side_effect=[f"wchar: {i * 2**22}" for i in range(6)])
+    @patch.object(subprocess, "Popen")
+    def test_large_layer_can_keep_streaming(self, popen, read):
+        proc = popen.return_value.__enter__.return_value
+        proc.returncode = 0
+        proc.communicate.side_effect = [subprocess.TimeoutExpired("crane", 60)] * 6 + [("", "")]
+        self.assertEqual(sync.copy_image(["crane", "copy"]).returncode, 0)
+        proc.kill.assert_not_called()
 
 
 class VersionTest(unittest.TestCase):
