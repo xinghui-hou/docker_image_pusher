@@ -1,4 +1,4 @@
-# 按 Docker Hub 的 last_updated 过滤最近 3 个自然月，再取版本号最高的 3 个稳定版。
+# 按 Docker Hub 的 last_updated 或 Quay 的 start_ts 过滤最近 3 个自然月，再取版本号最高的 3 个稳定版。
 # 同一版本的多个构建按 preferred_variants 顺序选一个。latest 另计，不删除 ACR 旧标签。
 window_months: 3
 max_versions: 3
@@ -11,3 +11,10 @@ images:
   - source: vllm/vllm-openai
     include_latest: true
     preferred_variants: ["", "-ubuntu2404", "-ubuntu2204", "-cu124", "-cu128"]
+
+  # 只接收 A3 + openEuler 正式版。上游通用 latest 未跟随这条产品线。
+  - source: quay.io/ascend/vllm-ascend
+    preferred_variants: ["-a3-openeuler"]
+    platforms: ["linux/arm64", "linux/amd64"]
+    include_latest: true
+    latest_policy: highest

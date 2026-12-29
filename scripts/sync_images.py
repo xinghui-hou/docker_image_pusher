@@ -4,6 +4,7 @@
 import argparse
 from collections import defaultdict
 from dataclasses import dataclass
+import json
 import os
 from pathlib import Path
 import re
@@ -32,20 +33,22 @@ def parse_images(lines):
             managed = False
         if not line or line.startswith("#"):
             continue
-        match = re.fullmatch(r"(?:--platform[=\s](\S+)\s+)?([^-\s]\S*)", line)
+        match = re.fullmatch(r"(?:--platform[=\s](\S+)\s+)?(--tag=latest\s+)?([^-\s]\S*)", line)
         if not match:
             raise ValueError(f"images.txt 第 {number} 行格式错误")
-        platform, src = match.groups()
+        platform, alias, src = match.groups()
+        if alias and not managed:
+            raise ValueError("--tag=latest 只用于托管块内的版本别名")
         path = src.split("@", 1)[0]
         owner, _, leaf = path.rpartition("/")
         name, _, tag = leaf.partition(":")
         owners[name].add(owner)
-        entries.append((src, platform, owner, name, tag or "latest", managed))
+        entries.append((src, platform, owner, name, "latest" if alias else tag or "latest", managed))
 
     images = []
     seen = {}
     for src, platform, owner, name, tag, managed in entries:
-        prefix = platform.replace("/", "_") + "_" if platform else ""
+        prefix = platform.replace("/", "_") + "_" if platform and "," not in platform else ""
         if len(owners[name]) > 1 and owner:
             prefix += owner.split("/")[-1] + "_"
         target = f"{prefix}{name}:{tag}"
@@ -122,6 +125,25 @@ def crane(*args, missing_ok=False):
         time.sleep(delay)
 
 
+def index_digest(ref, platforms):
+    """按索引摘要复制全部平台，禁止上游单架构 tag 被误当作双架构。"""
+    digest = crane("digest", ref)
+    path = ref.split("@", 1)[0]
+    if ":" in path.rsplit("/", 1)[-1]:
+        path = path.rsplit(":", 1)[0]
+    try:
+        index = json.loads(crane("manifest", f"{path}@{digest}"))
+        available = {f"{p['os']}/{p['architecture']}"
+                     for p in (m.get("platform") or {} for m in index["manifests"])
+                     if p.get("os") and p.get("architecture")}
+    except (ValueError, KeyError, TypeError) as exc:
+        raise RuntimeError(f"{ref} 没有可用的多架构索引") from exc
+    missing = set(platforms.split(",")) - available
+    if missing:
+        raise RuntimeError(f"{ref} 缺少架构 {sorted(missing)}")
+    return digest
+
+
 def sync(images, destination=None):
     verified = {}
     summary = ["## 镜像同步" if destination else "## 上游检查（只读）", ""]
@@ -130,7 +152,9 @@ def sync(images, destination=None):
         phase = "查询上游"
         print(f"[{phase}] {image.source} ({image.platform})")
         try:
-            digest = crane("digest", "--platform", image.platform, image.source)
+            multi = "," in image.platform
+            digest = (index_digest(image.source, image.platform) if multi
+                      else crane("digest", "--platform", image.platform, image.source))
             repo, tag = image.target.rsplit(":", 1)
             key = (repo, image.platform, digest)
             alias = ""
@@ -163,6 +187,10 @@ def sync(images, destination=None):
                     if crane("digest", dst) != digest:
                         raise RuntimeError("目标摘要与源摘要不一致")
                     status = "已验证"
+                if multi:
+                    phase = "验证多架构索引"
+                    if index_digest(dst, image.platform) != digest:
+                        raise RuntimeError("目标架构索引不匹配")
             verified.setdefault(key, tag)
             message = f"[{status}] {image.target}{alias} ({image.platform}) {digest}"
         except RuntimeError as exc:
