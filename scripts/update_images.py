@@ -121,6 +121,8 @@ def _rows_from_results(results):
         when = floor
         if ts:
             try:
+                # Python 3.9/3.10 仅支持 3 或 6 位小数，Hub 会省略末尾的零。
+                ts = re.sub(r"\.(\d+)(?=Z|[+-]|$)", lambda m: "." + m[1][:6].ljust(6, "0"), ts)
                 when = dt.datetime.fromisoformat(ts.replace("Z", "+00:00"))
             except ValueError:
                 when = floor
@@ -298,6 +300,8 @@ def build_block(cfg, rows, window_days, default_limit=None):
         lines.append(f"{src}:latest")
 
     latest_tag, how = choose_latest_version(rows, preferred)
+    if latest_tag and not variant_allowed(parse_ver(latest_tag)[4], preferred):
+        return [], "no-match"
     names = pick_versions(
         rows,
         window_days,

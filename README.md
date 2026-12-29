@@ -2,7 +2,7 @@
 
 使用Github Action将国外的Docker镜像转存到阿里云私有仓库，供国内服务器使用，免费易用<br>
 - 支持DockerHub, gcr.io, k8s.io, ghcr.io等任意仓库<br>
-- 支持最大40GB的大型镜像<br>
+- 使用 crane 在仓库间直接复制镜像层，无需在 Runner 上解压整张镜像<br>
 - 使用阿里云的官方线路，速度快<br>
 
 视频教程：https://www.bilibili.com/video/BV1Zn4y19743/
@@ -73,6 +73,27 @@ xhofe/alist
 xiaoyaliu/alist
 ```
 ![](doc/镜像重名.png)
+
+### 同步与核验
+
+`Docker` 工作流按 `images.txt` 顺序处理版本标签，最后核对托管的 `latest`。默认复制
+`linux/amd64`，显式指定平台时继续使用原来的目标名前缀。同步按单平台 manifest 摘要比对，
+上游多架构索引的摘要可能不同。目标摘要相同则跳过，复制后重新读取摘要核验。
+
+在 Actions 的运行摘要中查看每个标签的状态和摘要，例如 `sglang:latest = v1.0.1`。
+只有同摘要的版本标签已验证，才会从目标仓库内更新托管的 `latest`。
+如果上游刚刚发布、清单尚未更新或对应版本复制失败，该镜像保留原 `latest`，
+其余镜像继续处理，最终任务报错。先检查失败阶段，再运行版本发现或重新同步。
+遇到 429、服务端 5xx 或超时等临时错误，最多额外重试两次。
+
+在 Actions → Docker → Run workflow 中勾选 `dry_run` 可以只检查上游和版本对应关系，
+不会登录或写入阿里云。在仓库根目录也可以执行以下命令（需要 Go 1.25+ 和 Python 3.9+）。
+
+```bash
+go install github.com/google/go-containerregistry/cmd/crane@v0.22.1
+PATH="$(go env GOPATH)/bin:$PATH" python3 scripts/sync_images.py --dry-run
+python3 -m unittest discover -s tests
+```
 
 ### 定时执行
 修改/.github/workflows/docker.yaml文件
